@@ -4,21 +4,46 @@ const User = require('../models/User');
 const sendEmail = require('../utils/sendEmail');
 
 exports.signup = async (req, res) => {
-  const { name, email, password } = req.body;
-
   try {
-    const existing = await User.findOne({ email });
+    console.log("Signup body:", req.body);
+
+    const { name, email, password } = req.body || {};
+
+    // Validate request
+    if (!name || !email || !password) {
+      return res.status(400).json({
+        success: false,
+        message: "Name, email and password are required",
+        received: {
+          name: !!name,
+          email: !!email,
+          password: !!password,
+        },
+      });
+    }
+
+    const existing = await User.findOne({
+      email: email.trim().toLowerCase(),
+    });
+
     if (existing) {
-      return res.status(400).json({ success: false, message: 'Email already exists' });
+      return res.status(400).json({
+        success: false,
+        message: "Email already exists",
+      });
     }
 
     const hashed = await bcrypt.hash(password, 10);
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    const otpExpiry = Date.now() + 1000 * 60 * 5; // 5 min
+
+    const otp = Math.floor(
+      100000 + Math.random() * 900000
+    ).toString();
+
+    const otpExpiry = Date.now() + 1000 * 60 * 5;
 
     const user = new User({
-      name,
-      email,
+      name: name.trim(),
+      email: email.trim().toLowerCase(),
       password: hashed,
       verified: false,
       otp,
@@ -28,11 +53,27 @@ exports.signup = async (req, res) => {
 
     await user.save();
 
-    await sendEmail(email, "Verify your email", `Your OTP code is: ${otp}`);
+    try {
+      await sendEmail(
+        user.email,
+        "Verify your email",
+        `Your OTP code is: ${otp}`
+      );
+    } catch (emailError) {
+      console.error("Email sending failed:", emailError);
+      return res.status(500).json({
+        success: false,
+        message: "Account created but OTP email failed. Please resend OTP.",
+      });
+    }
 
-    const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET || 'secret', { expiresIn: '30d' });
+    const token = jwt.sign(
+      { id: user._id },
+      process.env.JWT_SECRET || "secret",
+      { expiresIn: "30d" }
+    );
 
-    res.status(201).json({
+    return res.status(201).json({
       success: true,
       message: "Account created. OTP sent to your email.",
       requiresVerification: true,
@@ -40,14 +81,18 @@ exports.signup = async (req, res) => {
         _id: user._id,
         name: user.name,
         email: user.email,
-        isSubscriber: user.isSubscriber
+        isSubscriber: user.isSubscriber,
       },
-      token
+      token,
     });
 
   } catch (err) {
     console.error("Signup error:", err);
-    res.status(500).json({ success: false, message: "Signup failed" });
+
+    return res.status(500).json({
+      success: false,
+      message: "Signup failed",
+    });
   }
 };
 
