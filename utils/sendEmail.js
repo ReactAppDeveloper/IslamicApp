@@ -9,7 +9,7 @@ const sendEmail = async (to, subject, content, isHtml = false) => {
       secure: false,
       auth: {
         user: "mwaqas@waiiz.com",
-        pass: "decxetvmkxhbcope",
+        pass: "cbzmxjkgvquhibwk",
       },
     });
 
