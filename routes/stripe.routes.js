@@ -4,6 +4,8 @@ const stripeController = require("../controllers/stripeController");
 
 router.post("/create-mobile-subscription", stripeController.createMobileSubscription);
 
+router.post("/create-one-time-payment",stripeController.createOneTimePayment);
+
 router.post("/complete-subscription", stripeController.completeSubscription);
 
 router.post("/retrieve-setup-intent", stripeController.retrieveSetupIntent);
