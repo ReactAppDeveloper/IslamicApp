@@ -498,10 +498,19 @@ exports.webhook = async (req, res) => {
         // Never let subscription events overwrite lifetime
         if (user.planType === "lifetime") break;
 
-        const subscriptionId = getStripeId(invoice.subscription);
+       const subscriptionId = getStripeId(
+  invoice.subscription ||
+  invoice.parent?.subscription_details?.subscription
+);
 
-        // Ignore non-subscription invoices
-        if (!subscriptionId) break;
+// Ignore non-subscription invoices
+if (!subscriptionId) {
+  console.log("No subscription ID found in invoice:", invoice.id);
+  console.log("Invoice parent:", JSON.stringify(invoice.parent, null, 2));
+  break;
+}
+
+console.log("Recurring invoice subscription ID:", subscriptionId);
 
         const subscription = await stripe.subscriptions.retrieve(
           subscriptionId
