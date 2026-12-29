@@ -11,12 +11,14 @@ const userSchema = new mongoose.Schema(
     otp: String,
     otpExpiry: Date,
     isSubscriber: { type: Boolean, default: false },
-    planType: { type: String, enum: ["monthly", "yearly"], default: "monthly" },
+    planType: {type: String,enum: ["monthly", "yearly", "lifetime"],default: "monthly"},
     stripeCustomerId: { type: String },
     subscriptionId: { type: String },
     subscriptionStatus: { type: String, default: "inactive" },
     currentPeriodEnd: {type: Date,default: null},
     lastPaymentAmount: { type: Number },
+    oneTimePaymentIntentId: {type: String,default: null},
+    lifetimeConfirmationEmailSentAt: {type: Date,default: null},
   },
   { timestamps: true }
 );
