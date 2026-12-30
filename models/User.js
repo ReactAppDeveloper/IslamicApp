@@ -19,6 +19,7 @@ const userSchema = new mongoose.Schema(
     lastPaymentAmount: { type: Number },
     oneTimePaymentIntentId: {type: String,default: null},
     lifetimeConfirmationEmailSentAt: {type: Date,default: null},
+    processedInvoiceIds: {type: [String],default: []},
   },
   { timestamps: true }
 );
