@@ -1,4 +1,3 @@
-
 const Stripe = require("stripe");
 
 const stripe = Stripe(process.env.STRIPE_SECRET_KEY, {
@@ -216,7 +215,7 @@ exports.createOneTimePayment = async (req, res) => {
 
     // Update Stripe customer description
     await stripe.customers.update(user.stripeCustomerId, {
-    description: "Subscribed via One-Time Payment",
+      description: "Subscribed via One-Time Payment",
     });
 
     const amountInCents = paymentAmount * 100;
@@ -424,10 +423,14 @@ exports.completeSubscription = async (req, res) => {
     user.subscriptionStatus = subscription.status;
     user.planType = plan;
 
-    if (subscription.current_period_end) {
-      user.currentPeriodEnd = new Date(
-        subscription.current_period_end * 1000
-      );
+    const subscriptionItem = subscription.items?.data?.[0];
+
+    const periodEnd =
+      subscriptionItem?.current_period_end ??
+      subscription.current_period_end;
+
+    if (Number.isFinite(periodEnd)) {
+      user.currentPeriodEnd = new Date(periodEnd * 1000);
     }
 
     if (paymentIntent?.amount_received) {
@@ -498,19 +501,19 @@ exports.webhook = async (req, res) => {
         // Never let subscription events overwrite lifetime
         if (user.planType === "lifetime") break;
 
-       const subscriptionId = getStripeId(
-  invoice.subscription ||
-  invoice.parent?.subscription_details?.subscription
-);
+        const subscriptionId = getStripeId(
+          invoice.subscription ||
+          invoice.parent?.subscription_details?.subscription
+        );
 
-// Ignore non-subscription invoices
-if (!subscriptionId) {
-  console.log("No subscription ID found in invoice:", invoice.id);
-  console.log("Invoice parent:", JSON.stringify(invoice.parent, null, 2));
-  break;
-}
+        // Ignore non-subscription invoices
+        if (!subscriptionId) {
+          console.log("No subscription ID found in invoice:", invoice.id);
+          console.log("Invoice parent:", JSON.stringify(invoice.parent, null, 2));
+          break;
+        }
 
-console.log("Recurring invoice subscription ID:", subscriptionId);
+        console.log("Recurring invoice subscription ID:", subscriptionId);
 
         const subscription = await stripe.subscriptions.retrieve(
           subscriptionId
@@ -535,10 +538,29 @@ console.log("Recurring invoice subscription ID:", subscriptionId);
         user.planType = planType;
         user.subscriptionId = subscription.id;
 
-        if (subscription.current_period_end) {
-          user.currentPeriodEnd = new Date(
-            subscription.current_period_end * 1000
-          );
+        const subscriptionItem = subscription.items?.data?.[0];
+
+        // Stripe Basil API: billing period is available on the subscription item
+        // and on the subscription invoice line. Use the matching line as fallback.
+        const subscriptionLine = invoice.lines?.data?.find(
+          (line) =>
+            line.parent?.type === "subscription_item_details" ||
+            line.type === "subscription"
+        );
+
+        const startTimestamp =
+          subscriptionItem?.current_period_start ??
+          subscription.current_period_start ??
+          subscriptionLine?.period?.start ??
+          invoice.created;
+
+        const endTimestamp =
+          subscriptionItem?.current_period_end ??
+          subscription.current_period_end ??
+          subscriptionLine?.period?.end;
+
+        if (Number.isFinite(endTimestamp)) {
+          user.currentPeriodEnd = new Date(endTimestamp * 1000);
         }
 
         if (invoice.amount_paid !== undefined) {
@@ -546,6 +568,26 @@ console.log("Recurring invoice subscription ID:", subscriptionId);
         }
 
         await user.save();
+        // Prevent duplicate invoice emails for the same Stripe invoice
+const invoiceClaim = await User.collection.updateOne(
+  { _id: user._id },
+  {
+    $addToSet: {
+      processedInvoiceIds: invoice.id,
+    },
+  }
+);
+
+if (invoiceClaim.modifiedCount === 0) {
+  console.log("Invoice email already processed:", invoice.id);
+  break;
+}
+console.log("INVOICE CLAIM RESULT:", {
+  invoiceId: invoice.id,
+  eventId: event.id,
+  eventType: event.type,
+  modifiedCount: invoiceClaim.modifiedCount,
+});
 
         // Invoice email
         const amountPaid = (
@@ -557,19 +599,40 @@ console.log("Recurring invoice subscription ID:", subscriptionId);
 
         const invoiceUrl = invoice.hosted_invoice_url;
 
-        const startTimestamp =
-          subscription.current_period_start;
+        // Accept Stripe Unix timestamps and the MongoDB Date saved on the user.
+        const formatEmailDate = (value) => {
+          if (value === null || value === undefined || value === "") {
+            return "N/A";
+          }
 
-        const endTimestamp =
-          subscription.current_period_end;
+          const date =
+            value instanceof Date
+              ? value
+              : typeof value === "number"
+                ? new Date(value < 1e12 ? value * 1000 : value)
+                : new Date(value);
 
-        const startDate = startTimestamp
-          ? new Date(startTimestamp * 1000).toLocaleDateString()
-          : "N/A";
+          return Number.isNaN(date.getTime())
+            ? "N/A"
+            : date.toLocaleDateString("en-US");
+        };
 
-        const endDate = endTimestamp
-          ? new Date(endTimestamp * 1000).toLocaleDateString()
-          : "N/A";
+        const startDate = formatEmailDate(
+          startTimestamp ?? invoice.created
+        );
+
+        const endDate = formatEmailDate(
+          endTimestamp ?? user.currentPeriodEnd
+        );
+
+        console.log("FINAL EMAIL DATES:", {
+          startDate,
+          endDate,
+          invoiceCreated: invoice.created,
+          stripePeriodStart: startTimestamp,
+          stripePeriodEnd: endTimestamp,
+          mongoPeriodEnd: user.currentPeriodEnd,
+        });
 
         const safeName = escapeHtml(user.name);
 
@@ -611,19 +674,35 @@ console.log("Recurring invoice subscription ID:", subscriptionId);
           </div>
         `;
 
-        await sendEmail(
-          user.email,
-          "Wasil App – Your Subscription Invoice",
-          emailHtml,
-          true
-        );
+       try {
+  await sendEmail(
+    user.email,
+    "Wasil App – Your Subscription Invoice",
+    emailHtml,
+    true
+  );
 
-        console.log("Subscription invoice email sent:", user.email);
+  console.log("Subscription invoice email sent:", user.email);
+  console.log("SUBSCRIPTION EMAIL SENT:", {
+  email: user.email,
+  invoiceId: invoice.id,
+  eventId: event.id,
+});
+} catch (emailError) {
+  await User.collection.updateOne(
+    { _id: user._id },
+    {
+      $pull: {
+        processedInvoiceIds: invoice.id,
+      },
+    }
+  );
+
+  throw emailError;
+}
         break;
       }
-
-
-      // -----------------------------------------------
+            // -----------------------------------------------
       // ONE-TIME PAYMENT SUCCESS - LIFETIME PREMIUM
       // -----------------------------------------------
 
@@ -682,165 +761,166 @@ console.log("Recurring invoice subscription ID:", subscriptionId);
           break;
         }
 
-       // Check whether this payment was already processed
-if (user.oneTimePaymentIntentId) {
-  if (user.oneTimePaymentIntentId !== paymentIntent.id) {
-    console.error("User already has a different lifetime payment");
-    break;
-  }
+        // Check whether this payment was already processed
+        if (user.oneTimePaymentIntentId) {
+          if (user.oneTimePaymentIntentId !== paymentIntent.id) {
+            console.error("User already has a different lifetime payment");
+            break;
+          }
 
-  console.log("Lifetime payment already activated");
-} else {
-  // Activate lifetime membership
-  user.isSubscriber = true;
-  user.planType = "lifetime";
-  user.subscriptionStatus = "active";
-  user.subscriptionId = null;
-  user.currentPeriodEnd = null;
-  user.lastPaymentAmount = paymentIntent.amount_received;
-  user.oneTimePaymentIntentId = paymentIntent.id;
+          console.log("Lifetime payment already activated");
+        } else {
+          // Activate lifetime membership
+          user.isSubscriber = true;
+          user.planType = "lifetime";
+          user.subscriptionStatus = "active";
+          user.subscriptionId = null;
+          user.currentPeriodEnd = null;
+          user.lastPaymentAmount = paymentIntent.amount_received;
+          user.oneTimePaymentIntentId = paymentIntent.id;
 
-  await user.save();
+          await user.save();
 
-  console.log(
-    "Lifetime Premium Activated:",
-    user.email,
-    paymentIntent.id
-  );
-}
-// -----------------------------------------------
-// SAVE BILLING ADDRESS TO STRIPE CUSTOMER
-// -----------------------------------------------
+          console.log(
+            "Lifetime Premium Activated:",
+            user.email,
+            paymentIntent.id
+          );
+        }
 
-const paymentMethodId = getStripeId(
-  paymentIntent.payment_method
-);
+        // -----------------------------------------------
+        // SAVE BILLING ADDRESS TO STRIPE CUSTOMER
+        // -----------------------------------------------
 
-if (paymentMethodId && user.stripeCustomerId) {
-  const paymentMethod = await stripe.paymentMethods.retrieve(
-    paymentMethodId
-  );
+        const paymentMethodId = getStripeId(
+          paymentIntent.payment_method
+        );
 
-  const billingDetails = paymentMethod.billing_details || {};
-  const billingAddress = billingDetails.address || {};
+        if (paymentMethodId && user.stripeCustomerId) {
+          const paymentMethod = await stripe.paymentMethods.retrieve(
+            paymentMethodId
+          );
 
-  const customerUpdate = {
-    description: "Subscribed via One-Time Lifetime Plan",
-  };
+          const billingDetails = paymentMethod.billing_details || {};
+          const billingAddress = billingDetails.address || {};
 
-  if (billingDetails.name) {
-    customerUpdate.name = billingDetails.name;
-  }
+          const customerUpdate = {
+            description: "Subscribed via One-Time Lifetime Plan",
+          };
 
-  if (billingDetails.phone) {
-    customerUpdate.phone = billingDetails.phone;
-  }
+          if (billingDetails.name) {
+            customerUpdate.name = billingDetails.name;
+          }
 
-  if (billingAddress.country) {
-    customerUpdate.address = {
-      line1: billingAddress.line1 || undefined,
-      line2: billingAddress.line2 || undefined,
-      city: billingAddress.city || undefined,
-      state: billingAddress.state || undefined,
-      postal_code: billingAddress.postal_code || undefined,
-      country: billingAddress.country,
-    };
-  }
+          if (billingDetails.phone) {
+            customerUpdate.phone = billingDetails.phone;
+          }
 
-  await stripe.customers.update(
-    user.stripeCustomerId,
-    customerUpdate
-  );
+          if (billingAddress.country) {
+            customerUpdate.address = {
+              line1: billingAddress.line1 || undefined,
+              line2: billingAddress.line2 || undefined,
+              city: billingAddress.city || undefined,
+              state: billingAddress.state || undefined,
+              postal_code: billingAddress.postal_code || undefined,
+              country: billingAddress.country,
+            };
+          }
 
-  console.log(
-    "Stripe customer billing address updated:",
-    billingAddress.country || "Country not provided"
-  );
-}
+          await stripe.customers.update(
+            user.stripeCustomerId,
+            customerUpdate
+          );
 
-// Send Lifetime confirmation email only once
-if (!user.lifetimeConfirmationEmailSentAt) {
-  const amountPaid = (
-    paymentIntent.amount_received / 100
-  ).toFixed(2);
+          console.log(
+            "Stripe customer billing address updated:",
+            billingAddress.country || "Country not provided"
+          );
+        }
 
-  const currency = paymentIntent.currency.toUpperCase();
+        // Send Lifetime confirmation email only once
+        if (!user.lifetimeConfirmationEmailSentAt) {
+          const amountPaid = (
+            paymentIntent.amount_received / 100
+          ).toFixed(2);
 
-  const safeName = escapeHtml(user.name || "Member");
+          const currency = paymentIntent.currency.toUpperCase();
 
-  const emailHtml = `
-    <div style="font-family:Arial,sans-serif;background:#f5f5f5;padding:20px;">
-      <div style="max-width:600px;margin:0 auto;background:#fff;border-radius:10px;overflow:hidden;">
+          const safeName = escapeHtml(user.name || "Member");
 
-        <div style="background:#DAA520;padding:20px;text-align:center;color:#fff;">
-          <h2>Wasil App</h2>
-          <p>Lifetime Premium Membership</p>
-        </div>
+          const emailHtml = `
+            <div style="font-family:Arial,sans-serif;background:#f5f5f5;padding:20px;">
+              <div style="max-width:600px;margin:0 auto;background:#fff;border-radius:10px;overflow:hidden;">
 
-        <div style="padding:25px;">
-          <p>Assalamu Alaikum <strong>${safeName}</strong>,</p>
+                <div style="background:#DAA520;padding:20px;text-align:center;color:#fff;">
+                  <h2>Wasil App</h2>
+                  <p>Lifetime Premium Membership</p>
+                </div>
 
-          <p>
-            Alhamdulillah! Your payment has been successfully received.
-            Your Lifetime Premium Membership is now active.
-          </p>
+                <div style="padding:25px;">
+                  <p>Assalamu Alaikum <strong>${safeName}</strong>,</p>
 
-          <table style="width:100%;border-collapse:collapse;">
-            <tr>
-              <td style="padding:10px;border-bottom:1px solid #eee;">
-                <strong>Amount Paid</strong>
-              </td>
-              <td style="padding:10px;border-bottom:1px solid #eee;">
-                ${amountPaid} ${currency}
-              </td>
-            </tr>
+                  <p>
+                    Alhamdulillah! Your payment has been successfully received.
+                    Your Lifetime Premium Membership is now active.
+                  </p>
 
-            <tr>
-              <td style="padding:10px;border-bottom:1px solid #eee;">
-                <strong>Membership</strong>
-              </td>
-              <td style="padding:10px;border-bottom:1px solid #eee;">
-                Lifetime Premium
-              </td>
-            </tr>
+                  <table style="width:100%;border-collapse:collapse;">
+                    <tr>
+                      <td style="padding:10px;border-bottom:1px solid #eee;">
+                        <strong>Amount Paid</strong>
+                      </td>
+                      <td style="padding:10px;border-bottom:1px solid #eee;">
+                        ${amountPaid} ${currency}
+                      </td>
+                    </tr>
 
-            <tr>
-              <td style="padding:10px;border-bottom:1px solid #eee;">
-                <strong>Status</strong>
-              </td>
-              <td style="padding:10px;border-bottom:1px solid #eee;color:green;">
-                Active
-              </td>
-            </tr>
-          </table>
+                    <tr>
+                      <td style="padding:10px;border-bottom:1px solid #eee;">
+                        <strong>Membership</strong>
+                      </td>
+                      <td style="padding:10px;border-bottom:1px solid #eee;">
+                        Lifetime Premium
+                      </td>
+                    </tr>
 
-          <p style="margin-top:25px;">
-            Thank you for supporting Wasil App.
-            May Allah reward you for your support.
-          </p>
+                    <tr>
+                      <td style="padding:10px;border-bottom:1px solid #eee;">
+                        <strong>Status</strong>
+                      </td>
+                      <td style="padding:10px;border-bottom:1px solid #eee;color:green;">
+                        Active
+                      </td>
+                    </tr>
+                  </table>
 
-          <p>JazakAllah Khair,<br/>Wasil App Team</p>
-        </div>
+                  <p style="margin-top:25px;">
+                    Thank you for supporting Wasil App.
+                    May Allah reward you for your support.
+                  </p>
 
-      </div>
-    </div>
-  `;
+                  <p>JazakAllah Khair,<br/>Wasil App Team</p>
+                </div>
 
-  await sendEmail(
-    user.email,
-    "Wasil App – Lifetime Premium Activated",
-    emailHtml,
-    true
-  );
+              </div>
+            </div>
+          `;
 
-  // Save email sent status after successful email delivery
-  user.lifetimeConfirmationEmailSentAt = new Date();
-  await user.save();
+          await sendEmail(
+            user.email,
+            "Wasil App – Lifetime Premium Activated",
+            emailHtml,
+            true
+          );
 
-  console.log("Lifetime confirmation email sent:", user.email);
-} else {
-  console.log("Lifetime confirmation email already sent:", user.email);
-}
+          // Save email sent status after successful email delivery
+          user.lifetimeConfirmationEmailSentAt = new Date();
+          await user.save();
+
+          console.log("Lifetime confirmation email sent:", user.email);
+        } else {
+          console.log("Lifetime confirmation email already sent:", user.email);
+        }
 
         break;
       }
@@ -954,10 +1034,14 @@ if (!user.lifetimeConfirmationEmailSentAt) {
           "trialing",
         ].includes(subscription.status);
 
-        if (subscription.current_period_end) {
-          user.currentPeriodEnd = new Date(
-            subscription.current_period_end * 1000
-          );
+        const subscriptionItem = subscription.items?.data?.[0];
+
+        const endTimestamp =
+          subscriptionItem?.current_period_end ??
+          subscription.current_period_end;
+
+        if (Number.isFinite(endTimestamp)) {
+          user.currentPeriodEnd = new Date(endTimestamp * 1000);
         }
 
         if (
